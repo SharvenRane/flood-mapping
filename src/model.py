@@ -1,49 +1,78 @@
+"""A small UNet for flood extent segmentation.
+
+The network is deliberately compact so it trains in seconds on CPU during the
+tests. It keeps the real UNet structure though: an encoder that downsamples
+twice, a bottleneck, and a decoder that upsamples back while concatenating the
+matching skip connections. The output is a single logit map for the flood class.
 """
-Flood Mapping - Model Architecture
-"""
+
+from __future__ import annotations
+
 import torch
 import torch.nn as nn
-import timm
-from einops import rearrange
 
 
-class FloodMapping(nn.Module):
-    """
-    Main model for flood mapping.
-    """
+class DoubleConv(nn.Module):
+    """Two 3x3 convolutions with normalization and a nonlinearity."""
 
-    def __init__(self, config):
+    def __init__(self, in_ch: int, out_ch: int):
         super().__init__()
-        self.config = config
-        self.encoder = timm.create_model(
-            config.backbone,
-            pretrained=config.pretrained,
-            features_only=True
-        )
-        self.head = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(self.encoder.feature_info[-1]["num_chs"], config.num_classes)
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
         )
 
-    def forward(self, x):
-        features = self.encoder(x)
-        out = self.head(features[-1])
-        return out
-
-    def extract_features(self, x):
-        features = self.encoder(x)
-        pooled = nn.functional.adaptive_avg_pool2d(features[-1], 1)
-        return pooled.flatten(1)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
 
 
-def build_model(config):
-    model = FloodMapping(config)
-    if config.get("checkpoint"):
-        state = torch.load(config.checkpoint, map_location="cpu")
-        model.load_state_dict(state["model"])
-    return model
+class UNet(nn.Module):
+    """Compact UNet with two downsampling stages.
 
-# update 4
+    Args:
+        in_channels: number of input channels, 1 for single polarization SAR.
+        out_channels: number of output channels, 1 for binary flood logits.
+        base_channels: width of the first encoder stage.
+    """
 
-# update 11
+    def __init__(self, in_channels: int = 1, out_channels: int = 1, base_channels: int = 16):
+        super().__init__()
+        c1, c2, c3 = base_channels, base_channels * 2, base_channels * 4
+
+        self.enc1 = DoubleConv(in_channels, c1)
+        self.enc2 = DoubleConv(c1, c2)
+        self.pool = nn.MaxPool2d(2)
+
+        self.bottleneck = DoubleConv(c2, c3)
+
+        self.up2 = nn.ConvTranspose2d(c3, c2, kernel_size=2, stride=2)
+        self.dec2 = DoubleConv(c3, c2)
+        self.up1 = nn.ConvTranspose2d(c2, c1, kernel_size=2, stride=2)
+        self.dec1 = DoubleConv(c2, c1)
+
+        self.head = nn.Conv2d(c1, out_channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        e1 = self.enc1(x)                 # full resolution
+        e2 = self.enc2(self.pool(e1))     # 1/2
+        b = self.bottleneck(self.pool(e2))  # 1/4
+
+        d2 = self.up2(b)                  # 1/2
+        d2 = self.dec2(torch.cat([d2, e2], dim=1))
+        d1 = self.up1(d2)                 # full resolution
+        d1 = self.dec1(torch.cat([d1, e1], dim=1))
+        return self.head(d1)
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
+        """Return a binary flood mask by thresholding the sigmoid probability."""
+        probs = torch.sigmoid(self.forward(x))
+        return (probs >= threshold).float()
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
